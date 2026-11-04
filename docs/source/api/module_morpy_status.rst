@@ -1,5 +1,5 @@
-morpy.status module
-===================
+status
+======
 
 Module
 -------

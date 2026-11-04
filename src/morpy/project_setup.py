@@ -264,15 +264,16 @@ def prepare_grid(
             f"       {db_path}."
             )
 
-    overwrite = not restart
-    reuse_existing = restart
+    if restart:
+        existing = "reuse"
+    else:
+        existing = "overwrite"
 
     for item in grid_list:
         create_modeldir(
             model=item.model,
             projectdir_path=project_dir,
-            overwrite=overwrite,
-            reuse_existing=reuse_existing,
+            existing=existing,
             config=config,
             include_additional_options=include_additional_options,
             include_comment_blocks=include_comment_blocks 

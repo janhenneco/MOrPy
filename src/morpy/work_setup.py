@@ -26,6 +26,10 @@ from .config import MesaConfig, require_active_config
 # Custom type for MESA workdir mode: star or binary
 WorkdirMode = Literal["star", "binary"]
 
+# Policy for create_modeldir when the model directory already exists
+ExistingModelDirPolicy = Literal["reuse", "overwrite", "error"]
+_EXISTING_POLICIES = ("reuse", "overwrite", "error")
+
 def import_inlists_from_dir(model: Model, 
                             source_dir: Path | str, 
                             default_options: DefaultsOptions,
@@ -253,8 +257,7 @@ def sync_model_with_disk(model: Model, default_options: DefaultsOptions, config:
 
 def create_modeldir(model: Model, 
                     projectdir_path: Path | str, 
-                    overwrite: bool = False,
-                    reuse_existing: bool = True,
+                    existing: ExistingModelDirPolicy = "reuse",
                     include_additional_options: bool = False,
                     include_comment_blocks: bool = True, 
                     config: MesaConfig | None = None,) -> Path:
@@ -266,9 +269,10 @@ def create_modeldir(model: Model,
         projectdir_path: path to the project directory in which this model directory will be placed.
             This can technically be any path, but in order to run the run the model, the mdoel directory should
             be placed inside a project directory containing the /src folder and Fortran executable.
-        overwrite: Overwrite the model directory if it already exists in the project directory.
-            Set this to False for restarts.
-        reuse_existing: Reuse existing model directoriy if it exist. Set to True for restarts.
+        existing: What to do if the model directory already exists in the project directory:
+            "reuse" keeps it untouched and only records a snapshot of its inlists (use for restarts),
+            "overwrite" replaces it with a freshly written directory (previous contents are deleted),
+            "error" raises FileExistsError.
         include_additional_options: If present, include unclassified namelist blocks in all inlists written to storage
             (see options.Inlist and options.Unclassifiednamelist documentation)
         include_comment_blocks: Add Inlist.comment_block to the top of the inlist files
@@ -279,9 +283,12 @@ def create_modeldir(model: Model,
     Raises:
         FileNotFoundError if projectdir_path does not exist.
         OSError if rm command fails when clearing out model_dirs that need to be overwritten.
-        ValueError if model has no inlists.
-        FileExistsError if path directory already exists and overwite=False or if file exists at same path.
+        ValueError if model has no inlists or if `existing` is not a valid option.
+        FileExistsError if the model directory already exists and existing="error".
     """
+
+    if existing not in _EXISTING_POLICIES:
+        raise ValueError(f"existing must be one of {_EXISTING_POLICIES}, got {existing!r}.")
 
     if config is None:
         config = require_active_config()
@@ -296,16 +303,17 @@ def create_modeldir(model: Model,
     model_dir = projectdir_path / model.name
 
     if model_dir.exists():
-        if reuse_existing:
+        if existing == "reuse":
             model.model_path = model_dir
             model.file_snapshot = _snapshot_model_inlists(model_dir)
             model.snapshot_taken_at = datetime.now(timezone.utc)
             return model_dir
-        if not overwrite:
-            raise FileExistsError(f"Cannot create model directory because path exists and is not a directory: {model_dir}\n " \
-                                  "If you wish to reuse existing model directories for grid reruns, use `reuse_exisiting = True`.")
-    
-        
+        if existing == "error":
+            raise FileExistsError(
+                f"Model directory already exists: {model_dir}\n"
+                'Use existing="reuse" to keep it (e.g. for restarts) '
+                'or existing="overwrite" to replace it.'
+            )
 
     mode = detect_workdir_mode(model)
 
@@ -352,7 +360,7 @@ def create_modeldir(model: Model,
             shutil.copy2(src_script, dst_script)
             dst_script.chmod(0o755)
         
-        if overwrite:
+        if existing == "overwrite":
             backup_dir = projectdir_path / f".{model.name}.bak-{uuid.uuid4().hex}"
 
             if model_dir.exists():
@@ -374,7 +382,7 @@ def create_modeldir(model: Model,
         else:
             if model_dir.exists():
                 raise FileExistsError(
-                    f"{model_dir} already exists. Use overwrite=True to replace it."
+                    f"{model_dir} was created while the model directory was being prepared."
                 )
             tmp_dir.replace(model_dir)
 

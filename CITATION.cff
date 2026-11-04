@@ -5,7 +5,7 @@ authors:
   given-names: "Jan"
   orcid: "https://orcid.org/0000-0003-4307-0060"
 title: "MOrPy: MESA Orchestrator in Python"
-version: 0.2.1
+version: 0.3.0
 doi: 10.5281/zenodo.23662416
-date-released: 2026-10-26
+date-released: 2026-11-04
 url: "https://github.com/janhenneco/MOrPy"

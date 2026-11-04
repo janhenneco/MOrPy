@@ -1,5 +1,5 @@
-morpy.work_setup module
-=======================
+work_setup
+==========
 
 Module
 -------

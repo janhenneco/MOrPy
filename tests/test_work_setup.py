@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 import morpy as mrun
 
 
@@ -114,3 +116,48 @@ def test_sync_model_with_disk_handles_removed_inlist(tmp_path):
 
     assert changed is True
     assert set(model.inlists.keys()) == {"inlist_0"}
+
+def _existing_model_dir(tmp_path, name):
+    mesa_dir = make_fake_mesa_dir(tmp_path)
+    config = mrun.MesaConfig.setup(mesa_dir=mesa_dir)
+    defaults = make_defaults(config)
+    project = tmp_path / "project"
+    project.mkdir()
+    model = build_star_model(name=name, defaults=defaults)
+    model_dir = mrun.create_modeldir(model=model, projectdir_path=project, config=config)
+    (model_dir / "marker.txt").write_text("old", encoding="utf-8")
+    return config, project, model, model_dir
+
+
+def test_create_modeldir_existing_reuse_keeps_directory(tmp_path):
+    config, project, model, model_dir = _existing_model_dir(tmp_path, "m5")
+
+    mrun.create_modeldir(model=model, projectdir_path=project, config=config, existing="reuse")
+
+    assert (model_dir / "marker.txt").exists()
+
+
+def test_create_modeldir_existing_overwrite_replaces_directory(tmp_path):
+    config, project, model, model_dir = _existing_model_dir(tmp_path, "m6")
+
+    mrun.create_modeldir(model=model, projectdir_path=project, config=config, existing="overwrite")
+
+    assert not (model_dir / "marker.txt").exists()
+    assert (model_dir / "inlist_0").is_file()
+    assert list(project.glob(".m6.*")) == []
+
+
+def test_create_modeldir_existing_error_raises(tmp_path):
+    config, project, model, model_dir = _existing_model_dir(tmp_path, "m7")
+
+    with pytest.raises(FileExistsError, match="existing="):
+        mrun.create_modeldir(model=model, projectdir_path=project, config=config, existing="error")
+
+    assert (model_dir / "marker.txt").exists()
+
+
+def test_create_modeldir_invalid_existing_value(tmp_path):
+    config, project, model, _ = _existing_model_dir(tmp_path, "m8")
+
+    with pytest.raises(ValueError, match="existing must be one of"):
+        mrun.create_modeldir(model=model, projectdir_path=project, config=config, existing="replace")

@@ -1,5 +1,5 @@
-morpy.cli module
-================
+cli
+===
 
 Module
 -------

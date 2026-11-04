@@ -1,5 +1,5 @@
-morpy.options module
-====================
+options
+=======
 
 Module
 -------

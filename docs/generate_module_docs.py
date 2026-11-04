@@ -28,7 +28,8 @@ def iter_modules(package_name: str) -> Iterable[str]:
 def render_rst_for_module(mod_name: str) -> str:
     mod = importlib.import_module(mod_name)
 
-    title = f"{mod_name} module"
+    short = mod_name.removeprefix(f"{PACKAGE_NAME}.") if mod_name != PACKAGE_NAME else mod_name
+    title = f"{short}"
     underline = "=" * len(title)
 
     # Collect classes + functions

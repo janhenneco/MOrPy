@@ -1,5 +1,5 @@
-morpy.project_setup module
-==========================
+project_setup
+=============
 
 Module
 -------

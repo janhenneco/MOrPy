@@ -1,5 +1,5 @@
-morpy.run module
-================
+run
+===
 
 Module
 -------
