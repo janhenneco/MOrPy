@@ -267,9 +267,8 @@ def create_modeldir(model: Model,
             This can technically be any path, but in order to run the run the model, the mdoel directory should
             be placed inside a project directory containing the /src folder and Fortran executable.
         overwrite: Overwrite the model directory if it already exists in the project directory.
-            Set this to False for restarts of existing grids.
-        reuse_existing: Reuse existing model directories if they exist. Set to True for restarts
-            of existing grids.
+            Set this to False for restarts.
+        reuse_existing: Reuse existing model directoriy if it exist. Set to True for restarts.
         include_additional_options: If present, include unclassified namelist blocks in all inlists written to storage
             (see options.Inlist and options.Unclassifiednamelist documentation)
         include_comment_blocks: Add Inlist.comment_block to the top of the inlist files

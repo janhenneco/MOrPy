@@ -191,7 +191,8 @@ def test_mesaoption_to_python_value_default_when_no_current(defaults_r24081):
     opt = defaults.controls.options["initial_mass"]  # default is "1" in this dataset
 
     assert opt.current_value is None
-    assert opt.to_python_value() == 1
+    with pytest.warns(UserWarning, match="current_value is None"):
+        assert opt.to_python_value() == 1
 
 
 def test_inlist_get_python_value(defaults_r24081):

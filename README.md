@@ -8,11 +8,11 @@
 
 The MESA Orchestrator in Python (MOrPy) software is designed to serve as an interface between the [Modules for Experiments in Stellar Astrophysics (`MESA`)](https://mesastar.org/) code and `Python`. It consists of a `Python` package (`morpy`) that allows the user to create ready-to-run `MESA` work directories, load, construct, edit, and inspect inlists, and consult and search `MESA` "settings" (i.e. default options) using `Python`. Moreover, it allows the user to compile and run `MESA`, construct model grids, run these grids, and consult their status, all from within a `Python` session or `Jupyter Notebook`. The code uses `Python`'s built-in `concurrent.futures` or `mpi4py` (for multi-node setups) for parallel computations.
 
-This software is currently still a work in progress and any feedback or feature requests are more than welcome via the GitHub Issues tool.
+**_This software is currently still a work in progress and any feedback or feature requests are more than welcome via GitHub [Issues](https://github.com/janhenneco/MOrPy/issues)._**
 
 **DISCLAIMER:** `MOrPy` is not intended to be used as a replacement for learning how to properly and responsibly use `MESA`. The user is expected to know how to [use `MESA`](https://docs.mesastar.org/en/26.4.1/using_mesa.html); how inlists work and are structured, how a work directory is structured, how to test convergence, and generally what the [best practices](https://docs.mesastar.org/en/26.4.1/using_mesa/best_practices.html) are. `MOrPy` is merely a tool that works as an interface with `Python` and thus facilitates and smooths out the process of setting up and running `MESA` computations, especially for model grids. 
 
-## Installation Instructions
+## Installation instructions
 
 ### 1. Requirements
 
@@ -38,7 +38,7 @@ Clone or download the repository, if necessary extract it, and move into the roo
 
 ### 3. Installation
 
-#### 3.1 Basic Installation
+#### 3.1 Basic installation
 
 1. Create a `Python` environment:
 
@@ -138,7 +138,7 @@ Feel free to check out the documentation here: [index.html](docs/build/html/inde
 More comprehensive documentation, please use the provided [examples](docs/examples/).
 
 
-## MOrPy Modules
+## MOrPy modules
 
 The `morpy` package's main modules are:
 
@@ -206,6 +206,15 @@ The DOI always points to the latest release of `MOrPy`. If you would like to cit
 You can also use the **"Cite this repository"** button on the right side of the GitHub page.
 
 Since `MOrPy` is a `Python` package that interacts with the `MESA` code, please also cite the `MESA` papers described in the [MESA documentation](https://mesastar.org/).
+
+## Planned features
+
+- Installation via PyPI (`pip install mesa-morpy`)
+- Dedicated instructions for setup on HPC + example `SLURM` scripts
+- Improved grid management of currently running grids (e.g. to terminate models going nowhere)
+- ...
+
+Suggestions for new feautures are always welcome via GitHub [Issues](https://github.com/janhenneco/MOrPy/issues).
 
 
 ## Generative AI Disclosure
