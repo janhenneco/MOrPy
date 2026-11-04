@@ -1,5 +1,5 @@
-morpy.run_types module
-======================
+run_types
+=========
 
 Module
 -------

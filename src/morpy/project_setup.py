@@ -112,7 +112,7 @@ def create_projectdir(
     Args:
         projectdir_path: Path to the project directory to create.
         mode: "star" or "binary"
-        include_columns_files: Add applicable *_columns.list files to the project directory.
+        include_columns_files: Add applicable DEFAULT *_columns.list files to the project directory.
         src_path: Use this src folder instead of the template src folder.
         columns_files_path: Copy all *_columns.list files from this folder instead, overriding
             include_columns_files and the template defaults.
@@ -249,20 +249,31 @@ def prepare_grid(
         )
     if not restart and db_existed:
         raise RuntimeError(
-            f"restart=False but {db_path} already exists, meaning this grid has run before. "
-            "Refusing to overwrite model directories and output. "
-            f"Delete {db_path} manually if you want a fresh start."
-        )
+            "------------- [MOrPy Error] -------------\n" 
+            "You have called the `prepare_grid` function targeted at a `project_dir`:\n" 
+            f"{project_dir}\n" 
+            f"with an existing SQL database file called: `{db_name}`\n" 
+            "and without setting `restart = True`.\n\n"
+            "The complete execution of this function was blocked as a safety feature\n"
+            "against accidentaly overwriting output of previously run models.\n\n"
+            f"--->   If you want to restart your grid computation,\n"
+            "       you should set `restart = True.\n\n"
+            "--->   If you want to overwrite all model directories and initiate\n"
+            f"       a fresh start for the grid computation you should\n"
+            "       manually delete the SQL database file at:\n"
+            f"       {db_path}."
+            )
 
-    overwrite = not restart
-    reuse_existing = restart
+    if restart:
+        existing = "reuse"
+    else:
+        existing = "overwrite"
 
     for item in grid_list:
         create_modeldir(
             model=item.model,
             projectdir_path=project_dir,
-            overwrite=overwrite,
-            reuse_existing=reuse_existing,
+            existing=existing,
             config=config,
             include_additional_options=include_additional_options,
             include_comment_blocks=include_comment_blocks 

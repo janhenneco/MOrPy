@@ -1,5 +1,5 @@
-morpy.parser module
-===================
+parser
+======
 
 Module
 -------

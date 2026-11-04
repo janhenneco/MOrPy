@@ -1,5 +1,5 @@
-morpy.utils module
-==================
+utils
+=====
 
 Module
 -------

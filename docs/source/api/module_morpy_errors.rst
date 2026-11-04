@@ -1,5 +1,5 @@
-morpy.errors module
-===================
+errors
+======
 
 Module
 -------

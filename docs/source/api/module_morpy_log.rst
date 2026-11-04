@@ -1,5 +1,5 @@
-morpy.log module
-================
+log
+===
 
 Module
 -------

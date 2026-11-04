@@ -856,6 +856,9 @@ def preview(options: list[MesaOption] | dict[str, MesaOption] | Iterable[MesaOpt
     else:
         option_items = list(options)
 
+    # Group options by namelist -> better when options are added to inlists later
+    option_items.sort(key=lambda option: option.namelist)
+
     rows: list[dict[str, str]] = []
     for o in option_items:
         desc = " ".join(o.description.split())

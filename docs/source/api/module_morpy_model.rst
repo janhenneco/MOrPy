@@ -1,5 +1,5 @@
-morpy.model module
-==================
+model
+=====
 
 Module
 -------

@@ -1,5 +1,5 @@
-morpy.repository module
-=======================
+repository
+==========
 
 Module
 -------

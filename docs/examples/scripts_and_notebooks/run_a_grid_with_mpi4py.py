@@ -183,4 +183,16 @@ morpy_status <PATH_TO_PROJECT_DIR> <DATABASE_FILE_NAME> <REFRESH SECONDS>
 ```
 morpy_stop <PATH_TO_PROJECT_DIR> <DATABASE_FILE_NAME>
 ```
+
+You can also cancel a single model by PID or by model ID (both listed in the status view) in the following way:
+
+```
+morpy_cancel_model <PATH_TO_PROJECT_DIR> <DATABASE_FILE_NAME> --model-id <MODEL_ID>
+```
+
+or 
+
+```
+morpy_cancel_model <PATH_TO_PROJECT_DIR> <DATABASE_FILE_NAME> --pid <PID>
+```
 '''

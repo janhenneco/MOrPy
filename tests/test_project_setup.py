@@ -150,3 +150,16 @@ def test_create_projectdir_rolls_back_on_failure(tmp_path, monkeypatch):
     assert not project.exists()
     leftovers = list(tmp_path.glob(".proj_rollback.tmp-*"))
     assert leftovers == []
+
+def test_prepare_grid_restart_error_message(tmp_path):
+    db_path = tmp_path / "runs.db"
+    db_path.touch()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        ps.prepare_grid(
+            project_dir=tmp_path,
+            grid_list=[],
+            restart=False,
+        )
+
+    print(str(exc_info.value))

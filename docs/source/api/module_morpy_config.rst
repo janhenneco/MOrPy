@@ -1,5 +1,5 @@
-morpy.config module
-===================
+config
+======
 
 Module
 -------
