@@ -15,6 +15,7 @@ Popen handles that cannot be persisted meaningfully.
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -22,10 +23,62 @@ from pathlib import Path
 from typing import Protocol
 import threading
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, select
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, event, select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from .run_types import RunHandle, RunResult, StateTransition
+
+
+# How long a connection waits for a lock held by another process before raising
+# "database is locked". The sqlite3 default (5 s) is too short when many MPI ranks
+# share one database on a network filesystem, where every lock is a network round trip.
+DEFAULT_SQLITE_BUSY_TIMEOUT_SECONDS = 120.0
+
+
+def _make_sqlite_engine(db_path: Path, *, begin_statement: str, busy_timeout_seconds: float) -> Engine:
+    """Create an SQLite engine that starts every transaction with `begin_statement`.
+
+    The sqlite3 driver normally decides itself when to emit BEGIN (only before the first
+    INSERT/UPDATE/DELETE). That is switched off here so SQLAlchemy's transaction boundaries
+    are used, with an explicit BEGIN statement:
+    - "BEGIN IMMEDIATE" for writes: the write lock is taken at the start of the transaction,
+      waiting up to `busy_timeout_seconds`. Without it, a transaction that reads first and
+      writes later can be refused immediately (without waiting) when another process is
+      writing, because SQLite cannot upgrade the lock without risking a deadlock.
+    - "BEGIN" (deferred) for reads, so readers do not block each other.
+    """
+    engine = create_engine(
+        f"sqlite:///{db_path}",
+        future=True,
+        connect_args={"timeout": busy_timeout_seconds},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_connection, connection_record) -> None:
+        if hasattr(dbapi_connection, "autocommit"):  # Python 3.12+
+            dbapi_connection.autocommit = sqlite3.LEGACY_TRANSACTION_CONTROL
+        dbapi_connection.isolation_level = None  # driver no longer emits BEGIN itself
+
+    @event.listens_for(engine, "begin")
+    def _on_begin(conn) -> None:
+        conn.exec_driver_sql(begin_statement)
+
+    return engine
+
+
+@dataclass(frozen=True)
+class GridControlState:
+    """Snapshot of the grid control row, read in a single query.
+
+    Attributes:
+        stop_requested: True if a grid stop was requested.
+        reason: Reason given with the stop request, if any.
+        timeout_deadline_at: UTC deadline after which the grid should stop, if a timeout is set.
+    """
+    stop_requested: bool = False
+    reason: str | None = None
+    timeout_deadline_at: datetime | None = None
 
 
 def _utc_now() -> datetime:
@@ -150,6 +203,7 @@ class RunRepository(Protocol):
     def clear_grid_timeout(self) -> None: ...
     def get_grid_timeout_deadline(self) -> datetime | None: ...
     def get_grid_stop_reason(self) -> str | None: ...
+    def get_grid_control_state(self) -> GridControlState: ...
 
 
 class SQLiteRunRepository:
@@ -165,12 +219,35 @@ class SQLiteRunRepository:
     Notes:
         JSON-like fields are serialized to compact JSON text for SQLite storage.
         Timestamp columns are stored as timezone-aware datetimes.
-        Writes are transaction-scoped using SessionLocal.begin().
+        Writes are transaction-scoped using SessionLocal.begin() and start with
+        BEGIN IMMEDIATE; reads use a separate engine with deferred transactions.
+        Several processes (e.g. MPI ranks) can safely share one database file, as long
+        as the filesystem supports coherent file locking (e.g. Lustre mounted with `flock`).
+        Do not use WAL journal mode on network filesystems.
     """
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        busy_timeout_seconds: float = DEFAULT_SQLITE_BUSY_TIMEOUT_SECONDS,
+    ) -> None:
+        """
+        Args:
+            db_path: Path to the SQLite database file.
+            busy_timeout_seconds: How long to wait for a lock held by another process
+                before raising "database is locked".
+        """
         self.db_path = Path(db_path)
-        self.engine = create_engine(f"sqlite:///{self.db_path}", future=True)
+        # Writes: take the write lock up front (BEGIN IMMEDIATE).
+        self.engine = _make_sqlite_engine(
+            self.db_path, begin_statement="BEGIN IMMEDIATE", busy_timeout_seconds=busy_timeout_seconds
+        )
         self.SessionLocal = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
+        # Reads: deferred transactions, so concurrent readers do not serialise.
+        self._read_engine = _make_sqlite_engine(
+            self.db_path, begin_statement="BEGIN", busy_timeout_seconds=busy_timeout_seconds
+        )
+        self._ReadSession = sessionmaker(self._read_engine, expire_on_commit=False, class_=Session)
         Base.metadata.create_all(self.engine)
 
     def upsert_model(self, model) -> None:
@@ -194,78 +271,78 @@ class SQLiteRunRepository:
         for item in models:
             self.upsert_model(item)
 
+    @staticmethod
+    def _get_or_create_control_row(session: Session) -> GridControlRow:
+        """Return the grid control row, creating it inside the current write transaction."""
+        row = session.get(GridControlRow, 1)
+        if row is None:
+            row = GridControlRow(
+                id=1,
+                stop_requested=False,
+                requested_at=None,
+                reason=None,
+            )
+            session.add(row)
+        return row
+
     def ensure_grid_control_row(self) -> None:
         with self.SessionLocal.begin() as session:
-            row = session.get(GridControlRow, 1)
-            if row is None:
-                row = GridControlRow(
-                    id=1,
-                    stop_requested=False,
-                    requested_at=None,
-                    reason=None,
-                )
-                session.add(row)
+            self._get_or_create_control_row(session)
 
     def clear_grid_stop_request(self) -> None:
-        self.ensure_grid_control_row()
         with self.SessionLocal.begin() as session:
-            row = session.get(GridControlRow, 1)
-            assert row is not None
+            row = self._get_or_create_control_row(session)
             row.stop_requested = False
             row.requested_at = None
             row.reason = None
 
     def is_grid_stop_requested(self) -> bool:
-        with self.SessionLocal() as session:
-            row = session.get(GridControlRow, 1)
-            if row is None:
-                return False
-            return bool(row.stop_requested)
+        return self.get_grid_control_state().stop_requested
 
     def set_grid_timeout(self, timeout_seconds: float) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be > 0")
-        self.ensure_grid_control_row()
         with self.SessionLocal.begin() as session:
-            row = session.get(GridControlRow, 1)
-            assert row is not None
+            row = self._get_or_create_control_row(session)
             now = _utc_now()
             row.timeout_seconds = float(timeout_seconds)
             row.timeout_started_at = now
             row.timeout_deadline_at = now + timedelta(seconds=float(timeout_seconds))
 
     def request_grid_stop(self, *, reason: str | None = None) -> None:
-        self.ensure_grid_control_row()
         with self.SessionLocal.begin() as session:
-            row = session.get(GridControlRow, 1)
-            assert row is not None
+            row = self._get_or_create_control_row(session)
             row.stop_requested = True
             row.requested_at = _utc_now()
             row.reason = reason
 
     def clear_grid_timeout(self) -> None:
-        self.ensure_grid_control_row()
         with self.SessionLocal.begin() as session:
-            row = session.get(GridControlRow, 1)
-            assert row is not None
-
+            row = self._get_or_create_control_row(session)
             row.timeout_seconds = None
             row.timeout_started_at = None
             row.timeout_deadline_at = None
 
-    def get_grid_timeout_deadline(self) -> datetime | None:
-        self.ensure_grid_control_row()
-        with self.SessionLocal() as session:
+    def get_grid_control_state(self) -> GridControlState:
+        """Read stop flag, stop reason and timeout deadline in one query (read-only).
+
+        A missing control row reads as "no stop requested, no timeout".
+        """
+        with self._ReadSession() as session:
             row = session.get(GridControlRow, 1)
-            assert row is not None
-            return _ensure_utc(row.timeout_deadline_at)
+            if row is None:
+                return GridControlState()
+            return GridControlState(
+                stop_requested=bool(row.stop_requested),
+                reason=row.reason,
+                timeout_deadline_at=_ensure_utc(row.timeout_deadline_at),
+            )
+
+    def get_grid_timeout_deadline(self) -> datetime | None:
+        return self.get_grid_control_state().timeout_deadline_at
 
     def get_grid_stop_reason(self) -> str | None:
-        self.ensure_grid_control_row()
-        with self.SessionLocal() as session:
-            row = session.get(GridControlRow, 1)
-            assert row is not None
-            return row.reason
+        return self.get_grid_control_state().reason
 
     def record_state_transition(self, transition: StateTransition) -> None:
         with self.SessionLocal.begin() as session:
@@ -380,12 +457,12 @@ class SQLiteRunRepository:
                     model_row.started_at = result.start_time
 
     def list_recent_runs(self, *, limit: int = 100) -> list[RunResult]:
-        with self.SessionLocal() as session:
+        with self._ReadSession() as session:
             stmt = select(RunRow).order_by(RunRow.start_time.desc()).limit(limit)
             return [self._row_to_run_result(row) for row in session.scalars(stmt)]
 
     def get_model_run_history(self, model_id: str) -> list[RunResult]:
-        with self.SessionLocal() as session:
+        with self._ReadSession() as session:
             stmt = (
                 select(RunRow)
                 .where(RunRow.model_id == model_id)
@@ -394,16 +471,16 @@ class SQLiteRunRepository:
             return [self._row_to_run_result(row) for row in session.scalars(stmt)]
 
     def get_model_row(self, model_id: str) -> ModelRow | None:
-        with self.SessionLocal() as session:
+        with self._ReadSession() as session:
             return session.get(ModelRow, model_id)
 
     def list_model_rows(self) -> list[ModelRow]:
-        with self.SessionLocal() as session:
+        with self._ReadSession() as session:
             stmt = select(ModelRow).order_by(ModelRow.model_name.asc())
             return list(session.scalars(stmt))
 
     def get_latest_run(self, model_id: str) -> RunResult | None:
-        with self.SessionLocal() as session:
+        with self._ReadSession() as session:
             stmt = (
                 select(RunRow)
                 .where(RunRow.model_id == model_id)
@@ -414,7 +491,7 @@ class SQLiteRunRepository:
             return self._row_to_run_result(row) if row is not None else None
 
     def get_latest_transition(self, model_id: str) -> StateTransition | None:
-        with self.SessionLocal() as session:
+        with self._ReadSession() as session:
             stmt = (
                 select(StateTransitionRow)
                 .where(StateTransitionRow.model_id == model_id)

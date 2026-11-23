@@ -36,6 +36,11 @@ MESA_VERSION = 'r26.04.1'
 OMP_THREADS = int(os.environ.get('SLURM_CPUS_PER_TASK', 1)) # Get the value from the SLURM script
 MODE = 'star'              # 'star' or 'binary'
 
+# All ranks share the SQLite database (DB_NAME) inside PROJECT_DIR. Put PROJECT_DIR on a
+# filesystem with coherent file locking that every compute node sees, e.g. Lustre mounted
+# with `flock` (check with `mount | grep <filesystem>`). Avoid NFS paths mounted with
+# `nocto` or `local_lock=...`, and node-local storage such as /tmp or /scratch if the job
+# spans several nodes or must survive resubmission.
 PROJECT_DIR = Path('/nobackup/proj/comet_ssemgm/morpy_test/project_dir').resolve()
 DB_NAME = 'runs.db'
 CACHE_DIR = Path('/nobackup/proj/comet_ssemgm/mesa_caches').resolve()  # Essential if using a shared MESA installation

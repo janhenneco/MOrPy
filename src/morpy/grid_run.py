@@ -40,6 +40,9 @@ ResumeMatchPolicy = Literal["id_only", "id_or_path"]
 ResumeFailedPolicy = Literal["rerun", "skip"]
 ResumeCancelledPolicy = Literal["rerun", "skip"]
 
+# How often each MPI rank checks the database for a stop request / timeout.
+_MPI_DB_CHECK_INTERVAL_SECONDS = 2.0
+
 
 @dataclass
 class GridRunItem:
@@ -500,17 +503,21 @@ def _poll_repo_stop_request(
     if (now_check - last_db_check) < db_check_interval_seconds:
         return cached_stop_requested, cached_stop_reason, last_db_check
 
-    deadline = tracker.repo.get_grid_timeout_deadline()
-    if deadline is not None and datetime.now(timezone.utc) >= deadline:
-        if not tracker.repo.is_grid_stop_requested():
-            if timeout is not None:
-                tracker.repo.request_grid_stop(reason=f"Grid timeout after {timeout} seconds")
-            else:
-                tracker.repo.request_grid_stop(reason="Grid timeout")
+    # One read per poll: with many MPI ranks polling the same database, every extra
+    # query adds lock traffic (slow on network filesystems).
+    state = tracker.repo.get_grid_control_state()
+    deadline = state.timeout_deadline_at
+    if (not state.stop_requested and deadline is not None
+            and datetime.now(timezone.utc) >= deadline):
+        if timeout is not None:
+            tracker.repo.request_grid_stop(reason=f"Grid timeout after {timeout} seconds")
+        else:
+            tracker.repo.request_grid_stop(reason="Grid timeout")
+        # Re-read: another rank may have requested the stop first with its own reason.
+        state = tracker.repo.get_grid_control_state()
 
-    stop_requested = tracker.repo.is_grid_stop_requested()
-    stop_reason = tracker.repo.get_grid_stop_reason() if stop_requested else None
-    return stop_requested, stop_reason, now_check
+    stop_reason = state.reason if state.stop_requested else None
+    return state.stop_requested, stop_reason, now_check
 
 
 
@@ -1090,7 +1097,9 @@ def run_models_mpi(
     db_stop_requested = False
     db_stop_reason: str | None = None
     last_db_check = 0.0
-    db_check_interval_seconds = 0.2
+    # Every rank polls the shared database; 2 s keeps lock traffic low with many ranks,
+    # and is negligible compared to MESA run times and the timeout safety margin.
+    db_check_interval_seconds = _MPI_DB_CHECK_INTERVAL_SECONDS
     stop_requested = False
 
     while local_items:
