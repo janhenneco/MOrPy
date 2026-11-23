@@ -17,8 +17,11 @@ from pathlib import Path
 import os
 from typing import Self, Mapping
 import shlex
+import shutil
 import subprocess
 from contextvars import ContextVar
+
+from .log import logger
 
 # This bit is here to make the active MesaConfig available by all modules
 # and avoid users having to pass a MesaVersion object when initialising Inlist and Model
@@ -221,9 +224,12 @@ class MesaConfig:
             with the resolved MESA/MESASDK variables, so later code in this process automatically 
             sees them. If False, do not modify os.environ; the method still returns the environment 
             dictionary, which you can pass explicitly to subprocess calls.
-        shell_executable: Path to the shell used to run the MESASDK init script. 
+        shell_executable: Path to the shell used to run the MESASDK init script.
             Most users should keep the default "/bin/bash".
             Change this only if your system requires a different shell executable.
+            The init script runs in a clean, non-login shell: BASH_ENV/ENV are removed and,
+            for bash, --noprofile --norc are passed, so cluster startup scripts (e.g. Lmod
+            initialisation) and user profiles do not run or leak into the environment.
         base_env:
             Optional starting environment mapping. If None, the current process environment (os.environ) is used.
             Provide this when you want a controlled or reproducible environment (for example in tests, CI, or isolated runs).
@@ -257,20 +263,23 @@ class MesaConfig:
         env.update(explicit)
 
         quoted_script = shlex.quote(str(init_script))
-        cmd = f"source {quoted_script} >/dev/null 2>&1 && env -0"
-
-        completed = subprocess.run(
-            [str(shell_executable), "-lc", cmd],
-            env=env,
-            capture_output=True,
-            check=False,
-        )
+        # Only stdout is discarded, so the init script's own error messages stay visible.
+        cmd = f"source {quoted_script} >/dev/null && env -0"
+        # Run in a clean, non-login shell. A login shell (or BASH_ENV/ENV) makes the
+        # system profile run first; on clusters this re-initialises Lmod in every
+        # process, which can race when many MPI ranks start at once.
+        args = [str(shell_executable)]
+        if Path(shell_executable).name == "bash":
+            args += ["--noprofile", "--norc"]
+        args += ["-c", cmd]
+        sub_env = {k: v for k, v in env.items() if k not in ("BASH_ENV", "ENV")}
+        completed = subprocess.run(args, env=sub_env, capture_output=True, check=False)
+        stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
 
         if completed.returncode != 0:
-            stderr_text = completed.stderr.decode("utf-8", errors="replace")
             raise RuntimeError(
                 "Failed to source MESASDK init script. "
-                f"Script: {init_script} | stderr: {stderr_text.strip()}"
+                f"Script: {init_script} | exit code: {completed.returncode} | stderr: {stderr_text}"
             )
 
         sourced_env: dict[str, str] = {}
@@ -283,6 +292,18 @@ class MesaConfig:
             sourced_env[key.decode("utf-8", errors="replace")] = value.decode(
                 "utf-8", errors="replace"
             )
+
+        # Success means the SDK is actually active: gfortran must be found inside the SDK.
+        # Check the directory it was found in, not the resolved binary (it may be a symlink).
+        gfortran = shutil.which("gfortran", path=sourced_env.get("PATH", ""))
+        if gfortran is None or not Path(gfortran).parent.resolve().is_relative_to(sdk_root):
+            raise RuntimeError(
+                "MESASDK init script ran, but gfortran does not come from the SDK. "
+                f"Expected it under: {sdk_root} | found: {gfortran} | stderr: {stderr_text}"
+            )
+
+        if stderr_text:
+            logger.warning(f"MESASDK init script wrote to stderr (ignored): {stderr_text}")
 
         # Keep explicit user-requested values authoritative.
         sourced_env.update(explicit)
@@ -316,9 +337,10 @@ def setup_mesa_env(
             with the resolved MESA/MESASDK variables, so later code in this process automatically 
             sees them. If False, do not modify os.environ; the method still returns the environment 
             dictionary, which you can pass explicitly to subprocess calls.
-        shell_executable: Path to the shell used to run the MESASDK init script. 
+        shell_executable: Path to the shell used to run the MESASDK init script.
             Most users should keep the default "/bin/bash".
             Change this only if your system requires a different shell executable.
+            The init script runs in a clean, non-login shell (see MesaConfig.set_mesa_env).
     Returns:
         cfg: MesaConfig object.
 

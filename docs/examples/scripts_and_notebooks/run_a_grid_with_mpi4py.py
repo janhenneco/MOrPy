@@ -163,10 +163,11 @@ in the `run/launch_grid` functions).
 The command is the following:
 
 ```
-mpirun -n N python run_a_grid_with_mpi4py.py
+mpirun -n N python -m mpi4py run_a_grid_with_mpi4py.py
 ```
 
-where N = the number of models to run in parallel
+where N = the number of models to run in parallel. The `-m mpi4py` part makes sure that an
+error on one rank aborts all ranks, instead of leaving the others waiting forever.
 '''
 
 ### 10. TRACK GRID STATUS OR STOP GRID
