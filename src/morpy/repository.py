@@ -20,14 +20,14 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Iterable, Protocol
 import threading
 
 from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, event, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from .run_types import RunHandle, RunResult, StateTransition
+from .run_types import RunHandle, RunObserver, RunResult, StateTransition
 
 
 # How long a connection waits for a lock held by another process before raising
@@ -184,6 +184,23 @@ class GridControlRow(Base):
     timeout_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     timeout_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+
+class MPICoordinatorRow(Base):
+    """Persistent marker for coordinator-owned process control."""
+    __tablename__ = "mpi_coordinator"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class MPICancelRequestRow(Base):
+    __tablename__ = "mpi_cancel_requests"
+
+    model_id: Mapped[str] = mapped_column(String, primary_key=True)
+    force: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    grace_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+
+
 class RunRepository(Protocol):
     def upsert_model(self, model) -> None: ...
     def record_state_transition(self, transition: StateTransition) -> None: ...
@@ -250,26 +267,79 @@ class SQLiteRunRepository:
         self._ReadSession = sessionmaker(self._read_engine, expire_on_commit=False, class_=Session)
         Base.metadata.create_all(self.engine)
 
+    @staticmethod
+    def _upsert_model_in_session(session: Session, model) -> None:
+        row = session.get(ModelRow, model.model_id)
+        if row is None:
+            row = ModelRow(model_id=model.model_id, model_name=model.name)
+            session.add(row)
+
+        row.model_name = model.name
+        row.model_path = str(model.model_path) if model.model_path is not None else None
+        row.state = model.state.value if getattr(model, "state", None) is not None else None
+        row.created_at = getattr(model, "created_at", None)
+        row.started_at = getattr(model, "started_at", None)
+        row.updated_at = getattr(model, "updated_at", None)
+        row.finished_at = getattr(model, "finished_at", None)
+        row.snapshot_taken_at = getattr(model, "snapshot_taken_at", None)
+        row.file_snapshot_json = _dump_json(getattr(model, "file_snapshot", {}))
+
     def upsert_model(self, model) -> None:
         with self.SessionLocal.begin() as session:
-            row = session.get(ModelRow, model.model_id)
-            if row is None:
-                row = ModelRow(model_id=model.model_id, model_name=model.name)
-                session.add(row)
-
-            row.model_name = model.name
-            row.model_path = str(model.model_path) if model.model_path is not None else None
-            row.state = model.state.value if getattr(model, "state", None) is not None else None
-            row.created_at = getattr(model, "created_at", None)
-            row.started_at = getattr(model, "started_at", None)
-            row.updated_at = getattr(model, "updated_at", None)
-            row.finished_at = getattr(model, "finished_at", None)
-            row.snapshot_taken_at = getattr(model, "snapshot_taken_at", None)
-            row.file_snapshot_json = _dump_json(getattr(model, "file_snapshot", {}))
+            self._upsert_model_in_session(session, model)
 
     def add_models_to_repo(self, models) -> None:
-        for item in models:
-            self.upsert_model(item)
+        with self.SessionLocal.begin() as session:
+            for model in models:
+                self._upsert_model_in_session(session, model)
+
+    def set_mpi_coordinator_active(self, active: bool) -> None:
+        with self.SessionLocal.begin() as session:
+            row = session.get(MPICoordinatorRow, 1)
+            if row is None:
+                row = MPICoordinatorRow(id=1, active=active)
+                session.add(row)
+            else:
+                if active and row.active:
+                    raise RuntimeError(
+                        "An MPI coordinator is already marked active. Verify that the previous "
+                        "job and its model processes have stopped before clearing the marker."
+                    )
+                row.active = active
+            if not active:
+                for request in session.scalars(select(MPICancelRequestRow)):
+                    session.delete(request)
+
+    def is_mpi_coordinator_active(self) -> bool:
+        with self._ReadSession() as session:
+            row = session.get(MPICoordinatorRow, 1)
+            return bool(row and row.active)
+
+    def request_mpi_cancel(self, model_id: str, *, force: bool, grace_seconds: float) -> None:
+        with self.SessionLocal.begin() as session:
+            coordinator = session.get(MPICoordinatorRow, 1)
+            if coordinator is None or not coordinator.active:
+                raise RuntimeError("The MPI coordinator is not active.")
+            model = session.get(ModelRow, model_id)
+            if model is None or (model.state or "").lower() not in {"running", "preparing", "queued"}:
+                raise ValueError(f"Model {model_id!r} is not active.")
+            request = session.get(MPICancelRequestRow, model_id)
+            if request is None:
+                session.add(MPICancelRequestRow(model_id=model_id, force=force, grace_seconds=grace_seconds))
+            else:
+                request.force = force
+                request.grace_seconds = grace_seconds
+
+    def list_mpi_cancel_requests(self) -> list[tuple[str, bool, float]]:
+        with self._ReadSession() as session:
+            return [(row.model_id, row.force, row.grace_seconds)
+                    for row in session.scalars(select(MPICancelRequestRow))]
+
+    def clear_mpi_cancel_request(self, model_id: str) -> None:
+        with self.SessionLocal.begin() as session:
+            request = session.get(MPICancelRequestRow, model_id)
+            if request is not None:
+                session.delete(request)
 
     @staticmethod
     def _get_or_create_control_row(session: Session) -> GridControlRow:
@@ -346,115 +416,142 @@ class SQLiteRunRepository:
 
     def record_state_transition(self, transition: StateTransition) -> None:
         with self.SessionLocal.begin() as session:
-            session.add(
-                StateTransitionRow(
-                    model_id=transition.model_id,
-                    run_id=transition.run_id,
-                    from_state=transition.from_state,
-                    to_state=transition.to_state,
-                    at=transition.at,
-                    reason=transition.reason,
-                    metadata_json=_dump_json(transition.metadata),
-                )
+            self._record_state_transition(session, transition)
+
+    @staticmethod
+    def _record_state_transition(session: Session, transition: StateTransition) -> None:
+        session.add(
+            StateTransitionRow(
+                model_id=transition.model_id,
+                run_id=transition.run_id,
+                from_state=transition.from_state,
+                to_state=transition.to_state,
+                at=transition.at,
+                reason=transition.reason,
+                metadata_json=_dump_json(transition.metadata),
             )
+        )
 
-            row = session.get(ModelRow, transition.model_id)
-            if row is None:
-                row = ModelRow(
-                    model_id=transition.model_id,
-                    model_name=transition.model_id,
-                )
-                session.add(row)
+        row = session.get(ModelRow, transition.model_id)
+        if row is None:
+            row = ModelRow(model_id=transition.model_id, model_name=transition.model_id)
+            session.add(row)
 
-            row.state = transition.to_state
-            row.updated_at = transition.at
-            if transition.to_state == "running" and row.started_at is None:
-                row.started_at = transition.at
-            if transition.to_state in {"completed", "failed", "cancelled"}:
-                row.finished_at = transition.at
+        row.state = transition.to_state
+        row.updated_at = transition.at
+        if transition.to_state == "running" and row.started_at is None:
+            row.started_at = transition.at
+        if transition.to_state in {"completed", "failed", "cancelled"}:
+            row.finished_at = transition.at
 
     def record_run_started(self, handle: RunHandle) -> None:
         with self.SessionLocal.begin() as session:
-            row = session.get(RunRow, handle.run_id)
-            if row is None:
-                row = RunRow(
-                    run_id=handle.run_id,
-                    model_id=handle.model_id,
-                    model_name=handle.model_name,
-                    model_path=str(handle.model_path),
-                    command_json=_dump_json(handle.command),
-                    cwd=str(handle.cwd),
-                    start_time=handle.start_time,
-                    pid=handle.pid,
-                    log_file_name=handle.log_file_name,
-                    metadata_json=_dump_json({"run_id": handle.run_id, "pid": str(handle.pid)}),
-                )
-                session.add(row)
-            else:
-                row.model_id = handle.model_id
-                row.model_name = handle.model_name
-                row.model_path = str(handle.model_path)
-                row.command_json = _dump_json(handle.command)
-                row.cwd = str(handle.cwd)
-                row.start_time = handle.start_time
-                row.pid = handle.pid
-                row.log_file_name = handle.log_file_name
-            
-            model_row = session.get(ModelRow, handle.model_id)
-            if model_row is None:
-                model_row = ModelRow(model_id=handle.model_id, model_name=handle.model_name)
-                session.add(model_row)
+            self._record_run_started(session, handle)
 
-            model_row.model_name = handle.model_name
-            model_row.model_path = str(handle.model_path)
-            model_row.state = "running"
-            model_row.started_at = handle.start_time if model_row.started_at is None else model_row.started_at
-            model_row.updated_at = handle.start_time
+    @staticmethod
+    def _record_run_started(session: Session, handle: RunHandle) -> None:
+        row = session.get(RunRow, handle.run_id)
+        if row is None:
+            row = RunRow(
+                run_id=handle.run_id,
+                model_id=handle.model_id,
+                model_name=handle.model_name,
+                model_path=str(handle.model_path),
+                command_json=_dump_json(handle.command),
+                cwd=str(handle.cwd),
+                start_time=handle.start_time,
+                pid=handle.pid,
+                log_file_name=handle.log_file_name,
+                metadata_json=_dump_json({
+                    "run_id": handle.run_id,
+                    "pid": str(handle.pid),
+                    **({"backend": handle.backend} if handle.backend else {}),
+                    **({"hostname": handle.hostname} if handle.hostname else {}),
+                }),
+            )
+            session.add(row)
+        else:
+            row.model_id = handle.model_id
+            row.model_name = handle.model_name
+            row.model_path = str(handle.model_path)
+            row.command_json = _dump_json(handle.command)
+            row.cwd = str(handle.cwd)
+            row.start_time = handle.start_time
+            row.pid = handle.pid
+            row.log_file_name = handle.log_file_name
+
+        model_row = session.get(ModelRow, handle.model_id)
+        if model_row is None:
+            model_row = ModelRow(model_id=handle.model_id, model_name=handle.model_name)
+            session.add(model_row)
+
+        model_row.model_name = handle.model_name
+        model_row.model_path = str(handle.model_path)
+        model_row.state = "running"
+        model_row.started_at = handle.start_time if model_row.started_at is None else model_row.started_at
+        model_row.updated_at = handle.start_time
 
     def record_run_finished(self, result: RunResult) -> None:
-        run_id = result.metadata.get("run_id")
         with self.SessionLocal.begin() as session:
-            row = session.get(RunRow, run_id) if run_id else None
-            if row is None:
-                row = RunRow(
-                    run_id=run_id or f"{result.model_id}:{result.start_time.isoformat()}",
-                    model_id=result.model_id,
-                    model_name=result.model_name,
-                    model_path=str(result.model_path),
-                    command_json=_dump_json(result.command),
-                    cwd=str(result.cwd),
-                    start_time=result.start_time,
-                )
-                session.add(row)
+            self._record_run_finished(session, result)
 
-            row.model_id = result.model_id
-            row.model_name = result.model_name
-            row.model_path = str(result.model_path)
-            row.command_json = _dump_json(result.command)
-            row.cwd = str(result.cwd)
-            row.start_time = result.start_time
-            row.end_time = result.end_time
-            row.success = result.success
-            row.terminal_state = result.terminal_state
-            row.return_code = result.return_code
-            row.duration_seconds = result.duration_seconds
-            row.stdout = result.stdout
-            row.stderr = result.stderr
-            row.sync_performed = result.sync_performed
-            if "pid" in result.metadata:
-                try:
-                    row.pid = int(result.metadata["pid"])
-                except ValueError:
-                    row.pid = None
-            row.metadata_json = _dump_json(result.metadata)
+    @staticmethod
+    def _record_run_finished(session: Session, result: RunResult) -> None:
+        run_id = result.metadata.get("run_id")
+        row = session.get(RunRow, run_id) if run_id else None
+        if row is None:
+            row = RunRow(
+                run_id=run_id or f"{result.model_id}:{result.start_time.isoformat()}",
+                model_id=result.model_id,
+                model_name=result.model_name,
+                model_path=str(result.model_path),
+                command_json=_dump_json(result.command),
+                cwd=str(result.cwd),
+                start_time=result.start_time,
+            )
+            session.add(row)
 
-            model_row = session.get(ModelRow, result.model_id)
-            if model_row is not None:
-                model_row.state = result.terminal_state
-                model_row.updated_at = result.end_time
-                model_row.finished_at = result.end_time
-                if model_row.started_at is None:
-                    model_row.started_at = result.start_time
+        row.model_id = result.model_id
+        row.model_name = result.model_name
+        row.model_path = str(result.model_path)
+        row.command_json = _dump_json(result.command)
+        row.cwd = str(result.cwd)
+        row.start_time = result.start_time
+        row.end_time = result.end_time
+        row.success = result.success
+        row.terminal_state = result.terminal_state
+        row.return_code = result.return_code
+        row.duration_seconds = result.duration_seconds
+        row.stdout = result.stdout
+        row.stderr = result.stderr
+        row.sync_performed = result.sync_performed
+        if "pid" in result.metadata:
+            try:
+                row.pid = int(result.metadata["pid"])
+            except ValueError:
+                row.pid = None
+        row.metadata_json = _dump_json(result.metadata)
+
+        model_row = session.get(ModelRow, result.model_id)
+        if model_row is not None:
+            model_row.state = result.terminal_state
+            model_row.updated_at = result.end_time
+            model_row.finished_at = result.end_time
+            if model_row.started_at is None:
+                model_row.started_at = result.start_time
+
+    def record_mpi_events(self, events: Iterable[tuple[str, StateTransition | RunHandle | RunResult]]) -> None:
+        """Persist a worker's ordered lifecycle events in one transaction."""
+        with self.SessionLocal.begin() as session:
+            for kind, value in events:
+                if kind == "transition" and isinstance(value, StateTransition):
+                    self._record_state_transition(session, value)
+                elif kind == "started" and isinstance(value, RunHandle):
+                    self._record_run_started(session, value)
+                elif kind == "finished" and isinstance(value, RunResult):
+                    self._record_run_finished(session, value)
+                else:
+                    raise ValueError(f"Invalid MPI lifecycle event: {kind!r}")
 
     def list_recent_runs(self, *, limit: int = 100) -> list[RunResult]:
         with self._ReadSession() as session:
@@ -633,6 +730,15 @@ class RepositoryObserver:
 
     def on_process_finished(self, result: RunResult) -> None:
         self.repo.record_run_finished(result)
+
+
+class RunTracking(Protocol):
+    @property
+    def observer(self) -> RunObserver: ...
+
+    @property
+    def live_tracker(self) -> LiveProcessRegistry: ...
+
 
 @dataclass
 class Tracker:

@@ -2,7 +2,7 @@
 
 This module provides:
 - run_models_local: local parallel orchestration using existing launch/wait APIs.
-- run_models_mpi: simple rank-split parallel execution using mpi4py.
+- run_models_mpi: coordinator-based parallel execution using mpi4py.
 - run_models: backend dispatcher.
 
 Design goals:
@@ -32,7 +32,7 @@ from .model import Model, ModelState
 from .options import DefaultsOptions
 from .run import launch_model, wait_for_model, terminate_run_process
 from .run_types import RunHandle, RunResult, StateTransition
-from .repository import Tracker
+from .repository import LiveProcessRegistry, RunTracking, Tracker
 
 QueuePolicy = Literal["fifo"] # First In, First Out
 GridBackend = Literal["local", "mpi"]
@@ -40,7 +40,7 @@ ResumeMatchPolicy = Literal["id_only", "id_or_path"]
 ResumeFailedPolicy = Literal["rerun", "skip"]
 ResumeCancelledPolicy = Literal["rerun", "skip"]
 
-# How often each MPI rank checks the database for a stop request / timeout.
+# How often the MPI coordinator checks the database for control requests.
 _MPI_DB_CHECK_INTERVAL_SECONDS = 2.0
 
 
@@ -392,7 +392,7 @@ def _cancel_running_item(
     command_name: str,
     sync_before_run: bool,
     capture_output: bool,
-    tracker: Tracker | None,
+    tracker: RunTracking | None,
     observer,
     stop_reason: str,
     restart_triggered: bool,
@@ -438,7 +438,7 @@ def _collect_run_result(
     process: subprocess.Popen,
     timeout: float | None,
     capture_output: bool,
-    tracker: Tracker | None,
+    tracker: RunTracking | None,
     backend: GridBackend,
     command_name: str,
     sync_before_run: bool,
@@ -670,6 +670,10 @@ def _stop_from_repository(
         if latest_run is None:
             missing_pid_model_ids.append(row.model_id)
             continue
+        if latest_run.metadata.get("backend") == "mpi":
+            failed_model_ids.append(row.model_id)
+            errors.append(f"{row.model_id}: MPI processes must be stopped on their worker node")
+            continue
 
         pid_text = latest_run.metadata.get("pid", "")
         if not pid_text.isdigit():
@@ -709,6 +713,7 @@ def _stop_from_repository(
 
 def find_active_model_id_by_pid(tracker: Tracker, pid: int) -> str | None:
     """Return the model_id of the active (running/preparing/queued) model currently using pid, if any."""
+    matches = []
     for row in tracker.repo.list_model_rows():
         state = (row.state or "").lower()
         if state not in {"running", "preparing", "queued"}:
@@ -718,8 +723,10 @@ def find_active_model_id_by_pid(tracker: Tracker, pid: int) -> str | None:
             continue
         pid_text = latest_run.metadata.get("pid", "")
         if pid_text.isdigit() and int(pid_text) == pid:
-            return row.model_id
-    return None
+            matches.append(row.model_id)
+    if len(matches) > 1:
+        raise ValueError(f"PID {pid} matches multiple models; select by model ID instead.")
+    return matches[0] if matches else None
 
 def cancel_model(
     model_id: str,
@@ -763,9 +770,15 @@ def cancel_model(
             "reason": f"model is not active (state={state!r})",
         }
 
+    if tracker.repo.is_mpi_coordinator_active():
+        tracker.repo.request_mpi_cancel(model_id, force=force, grace_seconds=grace_seconds)
+        return {"model_id": model_id, "mode": "mpi-request", "requested": True}
+
     latest_run = tracker.repo.get_latest_run(model_id)
     if latest_run is None:
         raise ValueError(f"No run record found for model_id '{model_id}'; cannot resolve PID.")
+    if latest_run.metadata.get("backend") == "mpi":
+        raise RuntimeError("Cannot safely cancel an MPI process without its coordinator.")
 
     pid_text = latest_run.metadata.get("pid", "")
     if not pid_text.isdigit():
@@ -1027,7 +1040,7 @@ def run_models_local(
     )
 
 def run_models_mpi(
-    items: list[GridRunItem],
+    items: Iterable[GridRunItem] | None,
     *,
     queue_policy: QueuePolicy = "fifo",
     sync_before_run: bool = True,
@@ -1039,235 +1052,22 @@ def run_models_mpi(
     capture_output: bool = True,
     timeout: float | None = None,
     tracker: Tracker | None = None,
-    ) -> GridRunResult:
-    """Run many models distributed across MPI ranks.
+    restart_policy: RestartPolicy | None = None,
+) -> GridRunResult:
+    """Run an MPI grid with rank 0 coordinating the remaining ranks."""
+    from .mpi_coordinator import run_coordinated_mpi
 
-    Work distribution is simple round-robin by rank for predictability.
-
-    Should be run as `mpirun -n <<MAX_WORKERS>> python mr_script.py` or 
-    `srun -n <<MAX_WORKERS>> python mr_script.py`, where <<MAX_WORKERS>>
-    is an integer number equivalent to `max_workers` in run_models_local.
-
-    Args:
-        items: list of GridRunItem objects containing the models to run.
-        queue_policy: QueyePolicy type. Currently only 'fifo' (=First In, First Out) available.
-        sync_before_run: If True (default), the function calls work_setup.sync_model_with_disk
-            to update the inlist attributes of Model in case the user made any changes to
-            the inlist files themselves. This ensures that the inlist files themselves remain
-            the ground truth.
-        default_options: DefaultOptions object. Should be passed if sync_before_run == True.
-        config: MesaConfig object. Will be reconstructed on the fly 
-            if not passed.
-        allow_unknown_options: If True, give a warning about inlist options that are not found in the defaults
-            files when syncing Model.inlists with inlists in the model directory. If False, raise an exception 
-            when inlist options are found that are not found in the defaults files.
-        command_name: Name of the "rn" script. Can be used for restarts by specifying "re"
-            or can be used for custom-named "rn" scripts.
-        capture_output: If True, capture stdout/stderr and include them in RunResult.
-            If False, wait without collecting output (stdout/stderr in result are empty strings).
-        timeout: Maximum time in seconds to wait before aborting.
-            If exceeded, the process is killed and RunTimeoutError is raised.
-        tracker: Optional Tracker object for in-memory information through
-            tracker.live_tracker and StateTransitions via the tracker.observer
-    Returns:
-        GridRunResult
-    """
-    if queue_policy != "fifo":
-        raise ValueError(f"Unsupported queue_policy: {queue_policy}")
-
-    try:
-        from mpi4py import MPI  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "run_models_mpi requires mpi4py. Install it or use backend='local'."
-        ) from exc
-
-    t0 = time.perf_counter()
-    comm = MPI.COMM_WORLD
-    rank = comm.Get_rank()
-    size = comm.Get_size()
-
-    if tracker is not None and rank == 0:
-        _prepare_tracker_for_grid(tracker, timeout)
-
-    local_items = deque(items[rank::size])
-    local_results: list[RunResult] = []
-    observer = tracker.observer if tracker is not None else None
-
-    db_stop_requested = False
-    db_stop_reason: str | None = None
-    last_db_check = 0.0
-    # Every rank polls the shared database; 2 s keeps lock traffic low with many ranks,
-    # and is negligible compared to MESA run times and the timeout safety margin.
-    db_check_interval_seconds = _MPI_DB_CHECK_INTERVAL_SECONDS
-    stop_requested = False
-
-    while local_items:
-        db_stop_requested, db_stop_reason, last_db_check = _poll_repo_stop_request(
-            tracker=tracker,
-            timeout=timeout,
-            last_db_check=last_db_check,
-            db_check_interval_seconds=db_check_interval_seconds,
-            cached_stop_requested=db_stop_requested,
-            cached_stop_reason=db_stop_reason,
-        )
-
-        if db_stop_requested:
-            stop_requested = True
-            stop_reason = db_stop_reason or "Cancelled by grid stop request"
-            restart_triggered = _should_mark_restart(stop_reason)
-            _cancel_pending_items(
-                local_items,
-                results=local_results,
-                backend="mpi",
-                command_name=command_name,
-                sync_before_run=sync_before_run,
-                stop_reason=stop_reason,
-                observer=observer,
-                restart_triggered=restart_triggered,
-            )
-            break
-
-        item = local_items.popleft()
-
-        try:
-            handle, process = launch_model(
-                model=item.model,
-                env=item.env,
-                sync_before_run=sync_before_run,
-                default_options=default_options,
-                config=config,
-                allow_unknown_options=allow_unknown_options,
-                command_name=command_name,
-                log_file_name=log_file_name,
-                tracker=tracker
-            )
-        except Exception as exc:
-            result = _exception_result(
-                item,
-                exc,
-                backend="mpi",
-                command_name=command_name,
-                sync_before_run=sync_before_run,
-            )
-            local_results.append(result)
-            if observer is not None:
-                observer.on_process_finished(result)
-            continue
-
-        launched_at = time.monotonic()
-
-        while True:
-            if process.poll() is not None:
-                result = _collect_run_result(
-                    item=item,
-                    handle=handle,
-                    process=process,
-                    timeout=None,
-                    capture_output=capture_output,
-                    tracker=tracker,
-                    backend="mpi",
-                    command_name=command_name,
-                    sync_before_run=sync_before_run,
-                    observer=observer,
-                )
-                local_results.append(result)
-                break
-
-            db_stop_requested, db_stop_reason, last_db_check = _poll_repo_stop_request(
-                tracker=tracker,
-                timeout=timeout,
-                last_db_check=last_db_check,
-                db_check_interval_seconds=db_check_interval_seconds,
-                cached_stop_requested=db_stop_requested,
-                cached_stop_reason=db_stop_reason,
-            )
-
-            if db_stop_requested:
-                stop_requested = True
-                stop_reason = db_stop_reason or "Cancelled by grid stop request"
-                restart_triggered = _should_mark_restart(stop_reason)
-                result = _cancel_running_item(
-                    item=item,
-                    handle=handle,
-                    process=process,
-                    backend="mpi",
-                    command_name=command_name,
-                    sync_before_run=sync_before_run,
-                    capture_output=capture_output,
-                    tracker=tracker,
-                    observer=observer,
-                    stop_reason=stop_reason,
-                    restart_triggered=restart_triggered,
-                )
-
-                local_results.append(result)
-                break
-
-            if tracker is None and timeout is not None and (time.monotonic() - launched_at) >= timeout:
-                result = _collect_run_result(
-                    item=item,
-                    handle=handle,
-                    process=process,
-                    timeout=0.0,
-                    capture_output=capture_output,
-                    tracker=tracker,
-                    backend="mpi",
-                    command_name=command_name,
-                    sync_before_run=sync_before_run,
-                    observer=observer,
-                    return_code_on_error=124,
-                )
-
-                local_results.append(result)
-                break
-
-            time.sleep(0.1)
-
-        if stop_requested:
-            stop_reason = db_stop_reason or "Cancelled by grid stop request"
-            restart_triggered = _should_mark_restart(stop_reason)
-            _cancel_pending_items(
-                local_items,
-                results=local_results,
-                backend="mpi",
-                command_name=command_name,
-                sync_before_run=sync_before_run,
-                stop_reason=stop_reason,
-                observer=observer,
-                restart_triggered=restart_triggered,
-            )
-            break
-
-    gathered = comm.gather(local_results, root=0)
-
-    if rank != 0:
-        return GridRunResult(
-            total=0,
-            completed=0,
-            failed=0,
-            cancelled=0,
-            results=[],
-            backend="mpi",
-            duration_seconds=time.perf_counter() - t0,
-        )
-
-    try:
-        flat_results: list[RunResult] = []
-        for chunk in gathered:
-            flat_results.extend(chunk)
-        return _summarize(
-            results=flat_results,
-            total=len(items),
-            backend="mpi",
-            duration_seconds=time.perf_counter() - t0,
-        )
-    finally:
-        _cleanup_tracker_after_grid(tracker)
+    return run_coordinated_mpi(
+        items, queue_policy=queue_policy, sync_before_run=sync_before_run,
+        default_options=default_options, config=config,
+        allow_unknown_options=allow_unknown_options, command_name=command_name,
+        log_file_name=log_file_name, capture_output=capture_output,
+        timeout=timeout, tracker=tracker, restart_policy=restart_policy,
+    )
 
 
 def run_grid(
-    items: Iterable[GridRunItem],
+    items: Iterable[GridRunItem] | None,
     *,
     backend: GridBackend = "local",
     max_workers: int = 1,
@@ -1288,8 +1088,10 @@ def run_grid(
     Dispatches to run_models_local or run_models_mpi based on backend.
 
     Args:
-        items: GridRunItem values for models to run.
+        items: GridRunItem values for models to run. With MPI, only rank 0
+            supplies items and a tracker; other ranks may pass None.
         backend: local for subprocess-based execution, mpi for mpi4py execution.
+            MPI requires at least two ranks; rank 0 coordinates the workers.
         max_workers: Maximum parallel workers for local backend.
         queue_policy: Queue policy (currently fifo only).
         sync_before_run: Sync model inlists from disk before each launch.
@@ -1306,6 +1108,17 @@ def run_grid(
     Returns:
         GridRunResult with per-model results and aggregate counts.
     """
+    if backend == "mpi":
+        return run_models_mpi(
+            items, queue_policy=queue_policy, sync_before_run=sync_before_run,
+            default_options=default_options, config=config,
+            allow_unknown_options=allow_unknown_options, command_name=command_name,
+            log_file_name=log_file_name, capture_output=capture_output,
+            timeout=timeout, tracker=tracker, restart_policy=restart_policy,
+        )
+
+    if items is None:
+        raise ValueError("items are required for the local backend")
     item_list = list(items)
 
     if restart_policy is not None and restart_policy.enabled:
@@ -1340,25 +1153,10 @@ def run_grid(
             tracker=tracker
         )
 
-    if backend == "mpi":
-        return run_models_mpi(
-            item_list,
-            queue_policy=queue_policy,
-            sync_before_run=sync_before_run,
-            default_options=default_options,
-            config=config,
-            allow_unknown_options=allow_unknown_options,
-            command_name=command_name,
-            log_file_name=log_file_name,
-            capture_output=capture_output,
-            timeout=timeout,
-            tracker=tracker
-        )
-
     raise ValueError(f"Unsupported backend: {backend}")
 
 def launch_grid(
-    items: Iterable[GridRunItem],
+    items: Iterable[GridRunItem] | None,
     *,
     backend: GridBackend = "local",
     max_workers: int = 1,
@@ -1375,11 +1173,14 @@ def launch_grid(
     restart_policy: RestartPolicy | None = None
     ) -> GridRunHandle:
     """Launch a grid run in the background and return immediately."""
-    item_list = list(items)
+    item_list = list(items) if items is not None else None
 
-    if restart_policy is not None and restart_policy.enabled:
+    if backend == "local" and item_list is None:
+        raise ValueError("items are required for the local backend")
+    if backend == "local" and restart_policy is not None and restart_policy.enabled:
         if tracker is None:
             raise ValueError("restart_policy requires tracker to be provided.")
+        assert item_list is not None
         item_list, _ = _reconcile_items_with_repository(item_list, tracker, restart_policy)
 
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mesa-grid")
@@ -1519,7 +1320,8 @@ def stop_grid(
             "terminated_model_ids": terminated_model_ids,
             "termination_errors": termination_errors,
         }
-    if recover_from_dbfile and active_tracker is not None:
+    if (recover_from_dbfile and active_tracker is not None
+            and not active_tracker.repo.is_mpi_coordinator_active()):
         mode_parts.append("recovery")
         skip_ids: set[str] = set()
         if live_summary is not None:

@@ -20,7 +20,6 @@ from pathlib import Path
 
 import numpy as np
 from mpi4py import MPI
-
 import morpy as mp
 
 # MPI specific setup:
@@ -36,8 +35,8 @@ MESA_VERSION = 'r26.04.1'
 OMP_THREADS = int(os.environ.get('SLURM_CPUS_PER_TASK', 1)) # Get the value from the SLURM script
 MODE = 'star'              # 'star' or 'binary'
 
-# All ranks share the SQLite database (DB_NAME) inside PROJECT_DIR. Put PROJECT_DIR on a
-# filesystem with coherent file locking that every compute node sees, e.g. Lustre mounted
+# Rank 0 owns the SQLite database (DB_NAME) inside PROJECT_DIR; workers access model files.
+# Put PROJECT_DIR on a filesystem with coherent file locking, e.g. Lustre mounted
 # with `flock` (check with `mount | grep <filesystem>`). Avoid NFS paths mounted with
 # `nocto` or `local_lock=...`, and node-local storage such as /tmp or /scratch if the job
 # spans several nodes or must survive resubmission.
@@ -224,12 +223,7 @@ if rank == 0:
 else:
     grid_list = None
     timeout = None
-
-grid_list = comm.bcast(grid_list, root=0)
-timeout = comm.bcast(timeout, root=0)
-comm.Barrier()
-
-tracker = mp.Tracker.create(db_path=PROJECT_DIR / DB_NAME)
+    tracker0 = None
 
 
 ### 5. RUN ################################################################################
@@ -240,7 +234,7 @@ result = mp.run_grid(grid_list,
                      default_options=def_opts,
                      config=mconf,
                      capture_output=True,
-                     tracker=tracker,
+                     tracker=tracker0,
                      command_name='rn',      # models in state "restart" switch to `re` automatically
                      timeout=timeout,
                      restart_policy=restart_policy)
@@ -259,7 +253,7 @@ if rank == 0:
     if restart_policy.cancelled_policy == 'skip':
         done_states.add('cancelled')
 
-    rows = tracker.repo.list_model_rows()
+    rows = tracker0.repo.list_model_rows()
     pending = [r for r in rows if (r.state or '').lower() not in done_states]
 
     if pending:

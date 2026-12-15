@@ -31,7 +31,7 @@ from .run_types import RunHandle, RunObserver, RunResult, StateTransition
 from .work_setup import sync_model_with_disk, WorkdirMode, detect_workdir_mode
 from .options import DefaultsOptions
 from .config import MesaConfig
-from .repository import Tracker
+from .repository import RunTracking, Tracker
 
 def _set_model_state(
     model: Model,
@@ -215,7 +215,7 @@ def launch_model(
     allow_unknown_options: bool = False,
     command_name: str = "rn",
     log_file_name: str = "log.out",
-    tracker: Tracker | None = None,
+    tracker: RunTracking | None = None,
 ) -> tuple[RunHandle, subprocess.Popen]:
     """Function to launch a single model in a non-blocking way. 
         The function performs preflight checks, starts the MESA model run and
@@ -331,13 +331,19 @@ def launch_model(
        log_start_offset=log_start_offset,
     )
 
-    _emit_transition(model, ModelState.RUNNING, observer=observer, run_id=run_id)
+    try:
+        _emit_transition(model, ModelState.RUNNING, observer=observer, run_id=run_id)
 
-    if observer is not None:
-        observer.on_process_started(handle)
-    
-    if live_tracker is not None:
-        live_tracker.register(handle, process)
+        if observer is not None:
+            observer.on_process_started(handle)
+
+        if live_tracker is not None:
+            live_tracker.register(handle, process)
+    except Exception:
+        terminate_run_process(process, force=True)
+        if live_tracker is not None:
+            live_tracker.unregister(model.model_id)
+        raise
 
     return handle, process
 
@@ -348,7 +354,7 @@ def wait_for_model(
     *,
     timeout: float | None = None,
     capture_output: bool = True,
-    tracker: Tracker | None = None,
+    tracker: RunTracking | None = None,
     cancel_requested: bool = False,
     cancel_reason: str | None = None
 ) -> RunResult:

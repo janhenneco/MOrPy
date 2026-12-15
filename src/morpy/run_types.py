@@ -75,6 +75,8 @@ class RunHandle:
         pid: Operating-system process ID of the launched run.
         log_file_name: Name of the terminal log file.
         sync_performed: True if sync of inlist was performed with disk
+        backend: Execution backend, if known.
+        hostname: Host that launched the process, if known.
     """
     run_id: str
     model_id: str
@@ -87,6 +89,8 @@ class RunHandle:
     log_file_name: str
     sync_performed: bool
     log_start_offset: int = 0
+    backend: str | None = None
+    hostname: str | None = None
 
 @dataclass
 class StateTransition:

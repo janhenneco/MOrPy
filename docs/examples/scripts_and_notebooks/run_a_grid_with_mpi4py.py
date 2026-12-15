@@ -129,13 +129,7 @@ if rank == 0:
 else:
     project_dir = None
     grid_list = None
-
-# Now we share all the required objects with all ranks
-project_dir = comm.bcast(project_dir, root=0)
-grid_list = comm.bcast(grid_list, root=0)
-
-# Here we let each rank connect to the prebuilt and fully populated DB file
-tracker = mp.Tracker.create(db_path=project_dir / DB_NAME)
+    tracker0 = None
 
 ### 8. SETTING UP GRID RUN FUNCTION
 
@@ -145,7 +139,7 @@ grid_handle = mp.run_grid(grid_list,
                             default_options=def_opts,
                             config=mconf,
                             capture_output=True,
-                            tracker=tracker,
+                            tracker=tracker0,
                             command_name='rn', 
                             timeout=300, 
                             restart_policy=restart_policy)
@@ -166,7 +160,8 @@ The command is the following:
 mpirun -n N python -m mpi4py run_a_grid_with_mpi4py.py
 ```
 
-where N = the number of models to run in parallel. The `-m mpi4py` part makes sure that an
+where N - 1 = the maximum number of models to run in parallel (rank 0 coordinates).
+The `-m mpi4py` part makes sure that an
 error on one rank aborts all ranks, instead of leaving the others waiting forever.
 '''
 

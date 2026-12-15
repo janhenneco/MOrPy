@@ -4,7 +4,7 @@
 #SBATCH --job-name=morpy_grid
 #SBATCH --time=00:10:00
 #SBATCH --nodes=1
-#SBATCH --ntasks=14              # = number of models running at the same time (MPI ranks)
+#SBATCH --ntasks=14              # rank 0 coordinates; 13 ranks run models
 #SBATCH --cpus-per-task=1        # = OMP_THREADS in the Python script
 #SBATCH --mem=60G
 #SBATCH --output=morpy_grid_%j.out

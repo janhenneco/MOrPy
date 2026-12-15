@@ -8,12 +8,13 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
 
 from morpy.repository import GridControlState, SQLiteRunRepository
-from morpy.run_types import StateTransition
+from morpy.run_types import RunHandle, StateTransition
 
 
 N_PROCESSES = 8
@@ -135,3 +136,92 @@ def test_busy_timeout_is_configurable(tmp_path):
     finally:
         blocker.execute("ROLLBACK")
         blocker.close()
+
+
+def test_add_models_commits_once_and_rolls_back_on_invalid_model(tmp_path):
+    repo = SQLiteRunRepository(tmp_path / "runs.db")
+    commits = []
+    event.listen(repo.engine, "commit", lambda connection: commits.append(True))
+
+    def model(model_id, snapshot):
+        return SimpleNamespace(
+            model_id=model_id, name=model_id, model_path=None, state=None,
+            file_snapshot=snapshot,
+        )
+
+    repo.add_models_to_repo([model("one", {}), model("two", {})])
+    assert len(commits) == 1
+    with pytest.raises(TypeError):
+        repo.add_models_to_repo([model("three", {}), model("four", {"invalid": object()})])
+    assert {row.model_id for row in repo.list_model_rows()} == {"one", "two"}
+
+
+def test_mpi_coordinator_marker_excludes_another_coordinator(tmp_path):
+    repo = SQLiteRunRepository(tmp_path / "runs.db")
+    other = SQLiteRunRepository(tmp_path / "runs.db")
+    repo.set_mpi_coordinator_active(True)
+    with pytest.raises(RuntimeError, match="already marked active"):
+        other.set_mpi_coordinator_active(True)
+    repo.set_mpi_coordinator_active(False)
+    other.set_mpi_coordinator_active(True)
+
+
+def test_mpi_events_commit_together_in_order_and_roll_back(tmp_path):
+    repo = SQLiteRunRepository(tmp_path / "runs.db")
+    commits = []
+    event.listen(repo.engine, "commit", lambda connection: commits.append(True))
+    now = datetime.now(timezone.utc)
+    cancelled = StateTransition(model_id="one", from_state="running", to_state="cancelled", at=now)
+    restarted = StateTransition(model_id="one", from_state="cancelled", to_state="restart", at=now)
+
+    repo.record_mpi_events([("transition", cancelled), ("transition", restarted)])
+    assert len(commits) == 1
+    assert repo.get_model_row("one").state == "restart"
+    with pytest.raises(ValueError, match="Invalid MPI lifecycle event"):
+        repo.record_mpi_events([("transition", cancelled), ("invalid", restarted)])
+    assert repo.get_model_row("one").state == "restart"
+
+
+def test_mpi_events_preserve_custom_observer(tmp_path):
+    from morpy.mpi_coordinator import _persist_events
+    from morpy.repository import RepositoryObserver, Tracker
+
+    tracker = Tracker.create(tmp_path / "runs.db")
+    seen = []
+
+    class CustomObserver(RepositoryObserver):
+        def on_state_transition(self, transition):
+            seen.append(transition.to_state)
+            super().on_state_transition(transition)
+
+    tracker.observer = CustomObserver(tracker.repo)
+    transition = StateTransition(
+        model_id="one", from_state="draft", to_state="running",
+        at=datetime.now(timezone.utc),
+    )
+    _persist_events(tracker, [("transition", transition)])
+    assert seen == ["running"]
+    assert tracker.repo.get_model_row("one").state == "running"
+
+
+def test_mpi_recovery_does_not_signal_remote_pid(tmp_path, monkeypatch):
+    from morpy.grid_run import cancel_model, find_active_model_id_by_pid, stop_grid
+    from morpy.repository import Tracker
+
+    tracker = Tracker.create(tmp_path / "runs.db")
+    now = datetime.now(timezone.utc)
+    for model_id in ("one", "two"):
+        tracker.repo.record_run_started(RunHandle(
+            run_id=f"run-{model_id}", model_id=model_id, model_name=model_id,
+            model_path=tmp_path, command=["rn"], cwd=tmp_path, start_time=now,
+            pid=12345, log_file_name="log.out", sync_performed=False,
+            backend="mpi", hostname=f"host-{model_id}",
+        ))
+    monkeypatch.setattr("morpy.grid_run._terminate_pid_tree",
+                        lambda *args, **kwargs: pytest.fail("signalled a remote PID"))
+    with pytest.raises(RuntimeError, match="without its coordinator"):
+        cancel_model("one", tracker=tracker)
+    with pytest.raises(ValueError, match="multiple models"):
+        find_active_model_id_by_pid(tracker, 12345)
+    result = stop_grid(tracker=tracker)
+    assert set(result["recovery"]["failed_model_ids"]) == {"one", "two"}
