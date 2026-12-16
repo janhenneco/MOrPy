@@ -310,15 +310,19 @@ def _curses_status_loop(
 ) -> None:
     """Render a scrollable, auto-refreshing status view inside a curses screen."""
     curses.curs_set(0)  # hide cursor
-    stdscr.timeout(int(refresh_seconds * 1000))
     scroll = 0
+    pad = None
+    lines: list[str] = []
+    next_refresh = 0.0
 
     while True:
-        lines = _build_status_lines(tracker, show_resume_summary)
-        max_w = max((len(line) for line in lines), default=0) + 1
-        pad = curses.newpad(max(len(lines), 1), max(max_w, 1))
-        for i, line in enumerate(lines):
-            pad.addnstr(i, 0, line, max_w - 1)
+        if pad is None or time.monotonic() >= next_refresh:
+            lines = _build_status_lines(tracker, show_resume_summary)
+            max_w = max((len(line) for line in lines), default=0) + 1
+            pad = curses.newpad(max(len(lines), 1), max(max_w, 1))
+            for i, line in enumerate(lines):
+                pad.addnstr(i, 0, line, max_w - 1)
+            next_refresh = time.monotonic() + refresh_seconds
 
         screen_h, screen_w = stdscr.getmaxyx()
         max_scroll = max(0, len(lines) - screen_h)
@@ -329,6 +333,7 @@ def _curses_status_loop(
         pad.noutrefresh(scroll, 0, 0, 0, max(screen_h - 1, 0), max(screen_w - 1, 0))
         curses.doupdate()
 
+        stdscr.timeout(max(1, int((next_refresh - time.monotonic()) * 1000)))
         key = stdscr.getch()
         if key in (ord('q'), 27):  # q or Esc
             break

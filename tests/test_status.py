@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import event
 
-from morpy import cli, repository
+from morpy import cli, repository, status
 from morpy.repository import SQLiteRunRepository, Tracker
 from morpy.run_types import RunHandle, RunResult, StateTransition
 from morpy.status import _resolve_model_status, grid_status
@@ -128,3 +128,73 @@ def test_bulk_status_matches_individual_lookups_and_uses_one_query(tmp_path):
     assert done.state == "paused"
     active = next(row for row in expected if row.model_id == "active")
     assert active.state == "running" and active.pid == 456
+
+
+def test_scrolling_reuses_status_until_refresh_deadline(monkeypatch):
+    clock = [0.0]
+    builds = []
+    positions = []
+    pads = []
+    timeouts = []
+    keys = iter([
+        (0.2, ord("j")),
+        (0.4, status.curses.KEY_NPAGE),
+        (0.6, ord("j")),
+        (0.8, status.curses.KEY_RESIZE),
+        (1.1, ord("j")),
+        (1.2, ord("j")),
+        (2.2, -1),
+        (2.3, ord("q")),
+    ])
+
+    class Screen:
+        height = 3
+
+        def timeout(self, milliseconds):
+            assert milliseconds > 0
+            timeouts.append(milliseconds)
+
+        def getmaxyx(self):
+            return self.height, 20
+
+        def erase(self):
+            pass
+
+        def noutrefresh(self):
+            pass
+
+        def getch(self):
+            now, key = next(keys)
+            clock[0] = now
+            if key == status.curses.KEY_RESIZE:
+                self.height = 4
+            return key
+
+    class Pad:
+        def addnstr(self, *args):
+            pass
+
+        def noutrefresh(self, scroll, *args):
+            positions.append(scroll)
+
+    def build_lines(tracker, show_resume_summary):
+        builds.append(clock[0])
+        return ["model"] * (12 if len(builds) == 1 else 2)
+
+    def newpad(*args):
+        pads.append(args)
+        return Pad()
+
+    monkeypatch.setattr(status.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(status, "_build_status_lines", build_lines)
+    monkeypatch.setattr(status.curses, "newpad", newpad)
+    monkeypatch.setattr(status.curses, "curs_set", lambda _: None)
+    monkeypatch.setattr(status.curses, "doupdate", lambda: None)
+
+    status._curses_status_loop(Screen(), object(), 1.0, True)
+
+    assert builds == [0.0, 1.1, 2.2]
+    assert len(pads) == 3
+    assert positions == [0, 1, 4, 5, 5, 0, 0, 0]
+    assert 190 <= timeouts[4] <= 200
+    assert timeouts[5] == 1000
