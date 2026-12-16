@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Iterable, Protocol
 import threading
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, event, select
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, event, inspect, select
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, load_only, mapped_column, sessionmaker
 
 from .run_types import RunHandle, RunObserver, RunResult, StateTransition
 
@@ -36,7 +36,9 @@ from .run_types import RunHandle, RunObserver, RunResult, StateTransition
 DEFAULT_SQLITE_BUSY_TIMEOUT_SECONDS = 120.0
 
 
-def _make_sqlite_engine(db_path: Path, *, begin_statement: str, busy_timeout_seconds: float) -> Engine:
+def _make_sqlite_engine(
+    db_path: Path, *, begin_statement: str, busy_timeout_seconds: float, read_only: bool = False
+) -> Engine:
     """Create an SQLite engine that starts every transaction with `begin_statement`.
 
     The sqlite3 driver normally decides itself when to emit BEGIN (only before the first
@@ -48,11 +50,19 @@ def _make_sqlite_engine(db_path: Path, *, begin_statement: str, busy_timeout_sec
       writing, because SQLite cannot upgrade the lock without risking a deadlock.
     - "BEGIN" (deferred) for reads, so readers do not block each other.
     """
-    engine = create_engine(
-        f"sqlite:///{db_path}",
-        future=True,
-        connect_args={"timeout": busy_timeout_seconds},
-    )
+    if read_only:
+        db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        engine = create_engine(
+            "sqlite://",
+            future=True,
+            creator=lambda: sqlite3.connect(db_uri, uri=True, timeout=busy_timeout_seconds),
+        )
+    else:
+        engine = create_engine(
+            f"sqlite:///{db_path}",
+            future=True,
+            connect_args={"timeout": busy_timeout_seconds},
+        )
 
     @event.listens_for(engine, "connect")
     def _on_connect(dbapi_connection, connection_record) -> None:
@@ -79,6 +89,19 @@ class GridControlState:
     stop_requested: bool = False
     reason: str | None = None
     timeout_deadline_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class StatusRun:
+    """Run fields used when constructing a model status."""
+    model_name: str
+    model_path: Path
+    start_time: datetime
+    end_time: datetime
+    terminal_state: str
+    return_code: int
+    stderr: str
+    metadata: dict[str, str]
 
 
 def _utc_now() -> datetime:
@@ -210,6 +233,7 @@ class RunRepository(Protocol):
     def get_model_run_history(self, model_id: str) -> list[RunResult]: ...
     def get_model_row(self, model_id: str) -> ModelRow | None: ...
     def list_model_rows(self) -> list[ModelRow]: ...
+    def list_status_records(self) -> list[tuple[ModelRow, StatusRun | None, StateTransition | None]]: ...
     def get_latest_run(self, model_id: str) -> RunResult | None: ...
     def get_latest_transition(self, model_id: str) -> StateTransition | None: ...
     def ensure_grid_control_row(self) -> None: ...
@@ -247,14 +271,18 @@ class SQLiteRunRepository:
         db_path: str | Path,
         *,
         busy_timeout_seconds: float = DEFAULT_SQLITE_BUSY_TIMEOUT_SECONDS,
+        existing_for_status: bool = False,
     ) -> None:
         """
         Args:
             db_path: Path to the SQLite database file.
             busy_timeout_seconds: How long to wait for a lock held by another process
                 before raising "database is locked".
+            existing_for_status: Open an existing database for status without creating schema.
         """
         self.db_path = Path(db_path)
+        if existing_for_status and not self.db_path.is_file():
+            raise FileNotFoundError(f"Status database not found: {self.db_path}")
         # Writes: take the write lock up front (BEGIN IMMEDIATE).
         self.engine = _make_sqlite_engine(
             self.db_path, begin_statement="BEGIN IMMEDIATE", busy_timeout_seconds=busy_timeout_seconds
@@ -262,10 +290,17 @@ class SQLiteRunRepository:
         self.SessionLocal = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
         # Reads: deferred transactions, so concurrent readers do not serialise.
         self._read_engine = _make_sqlite_engine(
-            self.db_path, begin_statement="BEGIN", busy_timeout_seconds=busy_timeout_seconds
+            self.db_path, begin_statement="BEGIN", busy_timeout_seconds=busy_timeout_seconds,
+            read_only=existing_for_status,
         )
         self._ReadSession = sessionmaker(self._read_engine, expire_on_commit=False, class_=Session)
-        Base.metadata.create_all(self.engine)
+        if existing_for_status:
+            required = {"models", "runs", "state_transitions"}
+            missing = required - set(inspect(self._read_engine).get_table_names())
+            if missing:
+                raise ValueError(f"Status database is missing required tables: {', '.join(sorted(missing))}")
+        else:
+            Base.metadata.create_all(self.engine)
 
     @staticmethod
     def _upsert_model_in_session(session: Session, model) -> None:
@@ -576,6 +611,48 @@ class SQLiteRunRepository:
             stmt = select(ModelRow).order_by(ModelRow.model_name.asc())
             return list(session.scalars(stmt))
 
+    def list_status_records(self) -> list[tuple[ModelRow, StatusRun | None, StateTransition | None]]:
+        """Read model status inputs in one snapshot, without captured stdout."""
+        run = aliased(RunRow)
+        transition = aliased(StateTransitionRow)
+        latest_run_id = (
+            select(RunRow.run_id).where(RunRow.model_id == ModelRow.model_id)
+            .order_by(RunRow.start_time.desc()).limit(1).correlate(ModelRow).scalar_subquery()
+        )
+        latest_transition_id = (
+            select(StateTransitionRow.id).where(StateTransitionRow.model_id == ModelRow.model_id)
+            .order_by(StateTransitionRow.at.desc(), StateTransitionRow.id.desc())
+            .limit(1).correlate(ModelRow).scalar_subquery()
+        )
+        stmt = (
+            select(ModelRow, run, transition)
+            .select_from(ModelRow)
+            .outerjoin_from(ModelRow, run, run.run_id == latest_run_id)
+            .outerjoin_from(ModelRow, transition, transition.id == latest_transition_id)
+            .options(
+                load_only(ModelRow.model_id, ModelRow.model_name, ModelRow.model_path, ModelRow.state,
+                          ModelRow.started_at, ModelRow.updated_at, ModelRow.finished_at),
+                load_only(run.run_id, run.model_name, run.model_path, run.start_time, run.end_time,
+                          run.terminal_state, run.return_code, run.stderr, run.metadata_json),
+            )
+        )
+        with self._ReadSession() as session:
+            records = []
+            for model_row, run_row, transition_row in session.execute(stmt):
+                result = None
+                if run_row is not None:
+                    start_time = _ensure_utc(run_row.start_time) or _utc_now()
+                    result = StatusRun(
+                        model_name=run_row.model_name, model_path=Path(run_row.model_path),
+                        start_time=start_time, end_time=_ensure_utc(run_row.end_time) or start_time,
+                        terminal_state=run_row.terminal_state or "failed",
+                        return_code=run_row.return_code if run_row.return_code is not None else 1,
+                        stderr=run_row.stderr or "", metadata=_load_json_dict(run_row.metadata_json),
+                    )
+                latest_transition = self._row_to_transition(transition_row) if transition_row else None
+                records.append((model_row, result, latest_transition))
+            return records
+
     def get_latest_run(self, model_id: str) -> RunResult | None:
         with self._ReadSession() as session:
             stmt = (
@@ -598,15 +675,15 @@ class SQLiteRunRepository:
             row = session.scalars(stmt).first()
             if row is None:
                 return None
-            return StateTransition(
-                model_id=row.model_id,
-                from_state=row.from_state,
-                to_state=row.to_state,
-                at=_ensure_utc(row.at) or _utc_now(),
-                reason=row.reason,
-                run_id=row.run_id,
-                metadata=_load_json_dict(row.metadata_json),
-            )
+            return self._row_to_transition(row)
+
+    @staticmethod
+    def _row_to_transition(row: StateTransitionRow) -> StateTransition:
+        return StateTransition(
+            model_id=row.model_id, from_state=row.from_state, to_state=row.to_state,
+            at=_ensure_utc(row.at) or _utc_now(), reason=row.reason, run_id=row.run_id,
+            metadata=_load_json_dict(row.metadata_json),
+        )
 
     def _row_to_run_result(self, row: RunRow) -> RunResult:
         return RunResult(
@@ -758,14 +835,15 @@ class Tracker:
     observer: RepositoryObserver
 
     @classmethod
-    def create(cls, db_path: str | Path) -> "Tracker":
+    def create(cls, db_path: str | Path, *, existing_for_status: bool = False) -> "Tracker":
         """Method to initialise the Tracker object. 
 
         Args:
             db_path: Path to the location where the SQL database file
             should be written to.
+            existing_for_status: Open an existing database without creating its schema.
         """
-        repo = SQLiteRunRepository(db_path=db_path)
+        repo = SQLiteRunRepository(db_path=db_path, existing_for_status=existing_for_status)
         return cls(
             repo = repo,
             observer = RepositoryObserver(repo),

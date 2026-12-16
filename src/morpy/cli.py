@@ -21,7 +21,7 @@ def main_status() -> None:
     parser.add_argument("refresh_seconds", type=float, help="Refresh interval for status in seconds.")
     args = parser.parse_args()
 
-    tracker = _build_tracker(args.project_dir, args.db_name)
+    tracker = Tracker.create(Path(args.project_dir) / args.db_name, existing_for_status=True)
     print_grid_status(tracker, refresh_seconds=args.refresh_seconds, clear_screen=True)
 
 

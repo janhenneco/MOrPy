@@ -5,7 +5,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .repository import LiveProcessRegistry, RunRepository, Tracker
+from .repository import LiveProcessRegistry, ModelRow, RunRepository, StatusRun, Tracker
+from .run_types import RunResult, StateTransition
 
 
 @dataclass
@@ -49,6 +50,17 @@ def _resolve_model_status(
     model_row = repo.get_model_row(model_id)
     latest_run = repo.get_latest_run(model_id)
     latest_transition = repo.get_latest_transition(model_id)
+    return _status_from_records(model_id, model_row, latest_run, latest_transition, live_tracker=live_tracker)
+
+
+def _status_from_records(
+    model_id: str,
+    model_row: ModelRow | None,
+    latest_run: RunResult | StatusRun | None,
+    latest_transition: StateTransition | None,
+    *,
+    live_tracker: LiveProcessRegistry | None = None,
+) -> ModelStatus:
     live_entry = live_tracker.get(model_id) if live_tracker is not None else None
 
     if model_row is None and latest_run is None and latest_transition is None and live_entry is None:
@@ -216,7 +228,11 @@ def grid_status(tracker: Tracker) -> list[ModelStatus]:
     """Return a list of ModelStatus objects."""
     repo = tracker.repo
     live_tracker = tracker.live_tracker
-    rows = [_resolve_model_status(model_row.model_id, repo, live_tracker=live_tracker) for model_row in repo.list_model_rows()]
+    rows = [
+        _status_from_records(model_row.model_id, model_row, latest_run, latest_transition,
+                             live_tracker=live_tracker)
+        for model_row, latest_run, latest_transition in repo.list_status_records()
+    ]
     rows.sort(key=lambda row: (row.model_name.lower(), row.model_id))
     return rows
 
